@@ -5,20 +5,22 @@
  * Endpoints:
  *   POST /exec  { action: "uploadFile", filename, mimeType, dataBase64 }
  *   POST /exec  { action: "saveClaude", content, mode? }   mode = "overwrite"|"append" (default: overwrite)
- *   GET  /exec  { action: "list" }   — list files in claude-uploads
+ *   POST /exec  { action: "list" }   — list files in claude-uploads (or GET /exec?token=...)
  *
  * Deploy as:
  *   Execute as: Me
  *   Who has access: Anyone  (or Anyone with Google account if you prefer)
  *
- * Set BEARER_TOKEN below to a secret string.
- * Pass it from the caller as header:  Authorization: Bearer <token>
+ * Set DRIVE_BEARER_TOKEN to a long random string in Project Settings > Script Properties.
+ * Until it is set, every request is refused.
+ * The caller puts it in the POST body:  { ..., token: "<token>" }
  */
 
 // ── CONFIG ────────────────────────────────────────────────────────────────────
 const BEARER_TOKEN   = PropertiesService.getScriptProperties().getProperty('DRIVE_BEARER_TOKEN');
 const FOLDER_NAME    = "claude-uploads";
 const CLAUDE_MD_NAME = "claude.md";
+const MAX_MB         = 50;   // the most Apps Script can put in one Drive file
 // ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -28,11 +30,13 @@ function doPost(e) {
   try {
     if (!checkAuth(e)) return jsonResponse({ ok: false, error: "Unauthorized" }, 401);
 
-    const body   = JSON.parse(e.postData.contents);
+    const body = parseBody(e);
+    if (!body) return jsonResponse({ ok: false, error: "The body must be a JSON object" }, 400);
     const action = body.action;
 
     if (action === "uploadFile") return handleUploadFile(body);
     if (action === "saveClaude") return handleSaveClaude(body);
+    if (action === "list") return handleList();
 
     return jsonResponse({ ok: false, error: "Unknown action: " + action }, 400);
 
@@ -64,24 +68,29 @@ function doGet(e) {
  */
 function handleUploadFile(body) {
   const { filename, mimeType, dataBase64 } = body;
-  if (!filename || !dataBase64) {
+  if (!isText(filename) || !isText(dataBase64)) {
     return jsonResponse({ ok: false, error: "filename and dataBase64 are required" }, 400);
   }
+  if (dataBase64.length * 3 / 4 > MAX_MB * 1024 * 1024) {
+    return jsonResponse({ ok: false, error: "The file is over " + MAX_MB + " MB" }, 413);
+  }
 
-  const folder = getOrCreateFolder(FOLDER_NAME);
-  const blob   = Utilities.newBlob(
+  // Everything that can be wrong with the request is found before Drive is touched.
+  const blob = Utilities.newBlob(
     Utilities.base64Decode(dataBase64),
     mimeType || "application/octet-stream",
     filename
   );
 
-  // Overwrite if same name exists
-  const existing = folder.getFilesByName(filename);
-  if (existing.hasNext()) {
-    existing.next().setTrashed(true);
-  }
+  const file = oneAtATime(() => {
+    const folder = getOrCreateFolder(FOLDER_NAME);
+    // The new file first: if Drive refuses it, the old one is still there.
+    const old     = notTrashed(folder.getFilesByName(filename));
+    const created = folder.createFile(blob);
+    old.forEach(f => f.setTrashed(true));
+    return created;
+  });
 
-  const file = folder.createFile(blob);
   return jsonResponse({
     ok: true,
     action: "uploadFile",
@@ -96,26 +105,22 @@ function handleUploadFile(body) {
  * Body: { action, content, mode? }  mode = "overwrite" | "append"
  */
 function handleSaveClaude(body) {
-  const content = body.content || "";
+  const content = body.content;
   const mode    = body.mode || "overwrite";
-
-  const folder   = getOrCreateFolder(FOLDER_NAME);
-  const existing = folder.getFilesByName(CLAUDE_MD_NAME);
-
-  let file;
-
-  if (existing.hasNext()) {
-    file = existing.next();
-    if (mode === "append") {
-      const current = file.getBlob().getDataAsString();
-      file.setContent(current + "\n\n" + content);
-    } else {
-      // overwrite
-      file.setContent(content);
-    }
-  } else {
-    file = folder.createFile(CLAUDE_MD_NAME, content, "text/plain");
+  if (typeof content !== "string") {
+    return jsonResponse({ ok: false, error: "content is required" }, 400);
   }
+  if (mode !== "overwrite" && mode !== "append") {
+    return jsonResponse({ ok: false, error: "mode must be overwrite or append" }, 400);
+  }
+
+  const file = oneAtATime(() => {
+    const folder = getOrCreateFolder(FOLDER_NAME);
+    const note   = notTrashed(folder.getFilesByName(CLAUDE_MD_NAME))[0];
+    if (!note) return folder.createFile(CLAUDE_MD_NAME, content, "text/plain");
+    note.setContent(mode === "append" ? note.getBlob().getDataAsString() + "\n\n" + content : content);
+    return note;
+  });
 
   return jsonResponse({
     ok: true,
@@ -131,18 +136,12 @@ function handleSaveClaude(body) {
  */
 function handleList() {
   const folder = getOrCreateFolder(FOLDER_NAME);
-  const iter   = folder.getFiles();
-  const files  = [];
-
-  while (iter.hasNext()) {
-    const f = iter.next();
-    files.push({
-      name:    f.getName(),
-      fileId:  f.getId(),
-      url:     f.getUrl(),
-      updated: f.getLastUpdated().toISOString()
-    });
-  }
+  const files  = notTrashed(folder.getFiles()).map(f => ({
+    name:    f.getName(),
+    fileId:  f.getId(),
+    url:     f.getUrl(),
+    updated: f.getLastUpdated().toISOString()
+  }));
 
   return jsonResponse({ ok: true, folder: FOLDER_NAME, count: files.length, files: files });
 }
@@ -151,31 +150,54 @@ function handleList() {
 // ── HELPERS ───────────────────────────────────────────────────────────────────
 
 function getOrCreateFolder(name) {
-  const root   = DriveApp.getRootFolder();
-  const iter   = root.getFoldersByName(name);
-  if (iter.hasNext()) return iter.next();
-  return root.createFolder(name);
+  const root = DriveApp.getRootFolder();
+  return notTrashed(root.getFoldersByName(name))[0] || root.createFolder(name);
 }
 
-function checkAuth(e) {
-  // Check Authorization header first (POST requests)
-  const authHeader = (e.parameter && e.parameter.token) ||
-                     (e.postData && getAuthHeader(e));
-  return authHeader === BEARER_TOKEN;
+/** A Drive iterator as a list, without what is in the trash. */
+function notTrashed(iter) {
+  const found = [];
+  while (iter.hasNext()) {
+    const item = iter.next();
+    if (!item.isTrashed()) found.push(item);
+  }
+  return found;
 }
 
-/**
- * Apps Script doesn't expose request headers directly.
- * Pass the token as a query param:  ?token=<BEARER_TOKEN>
- * OR include it in the POST body:   { ..., token: "<BEARER_TOKEN>" }
- */
-function getAuthHeader(e) {
+/** Runs one write at a time, so two appends can't lose one of them. */
+function oneAtATime(write) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) throw new Error("Another request is still writing. Try again.");
+  try {
+    return write();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function isText(v) {
+  return typeof v === "string" && v.trim() !== "";
+}
+
+/** The POST body as an object, or null. */
+function parseBody(e) {
   try {
     const body = JSON.parse(e.postData.contents);
-    return body.token || null;
+    return body && typeof body === "object" ? body : null;
   } catch (_) {
     return null;
   }
+}
+
+/**
+ * Apps Script doesn't show request headers, so the token comes in the POST body
+ * ({ ..., token }) or, for GET, in the address (?token=...).
+ * With no token set in Script Properties, nobody gets in.
+ */
+function checkAuth(e) {
+  if (!BEARER_TOKEN) return false;
+  const given = (e && e.parameter && e.parameter.token) || (parseBody(e) || {}).token;
+  return given === BEARER_TOKEN;
 }
 
 function jsonResponse(data, statusCode) {

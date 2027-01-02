@@ -17,7 +17,7 @@ Two-part bridge that lets Claude (web/artifact) push files and notes directly in
 ### Apps Script (one-time + on change)
 1. Go to script.google.com → New project → name it `claude-drive-endpoint`
 2. Paste `apps-script/claude_drive_endpoint.gs`
-3. Set `BEARER_TOKEN` to a long random string
+3. Project Settings → Script Properties → add `DRIVE_BEARER_TOKEN`, a long random string
 4. Deploy → Web app → Execute as: Me → Access: Anyone → copy URL
 
 ### Artifact UI
@@ -45,5 +45,5 @@ https://script.google.com/macros/s/AKfycbzlwyTMGoMLBjN893-N10xyAJharUFwLzLVnQ2OC
 
 ## Credentials (never commit)
 
-- `BEARER_TOKEN` — set in the .gs file before deploying; rotate in Apps Script editor
+- `DRIVE_BEARER_TOKEN` — set in Apps Script → Project Settings → Script Properties; rotate there
 - `ANTHROPIC_API_KEY` — entered in the UI at runtime, never stored
